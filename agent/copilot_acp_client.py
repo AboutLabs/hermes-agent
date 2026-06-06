@@ -25,6 +25,7 @@ from agent.file_safety import get_read_block_error, is_write_denied
 from agent.redact import redact_sensitive_text
 
 ACP_MARKER_BASE_URL = "acp://copilot"
+CURSOR_ACP_MARKER_BASE_URL = "acp://cursor"
 _DEFAULT_TIMEOUT_SECONDS = 900.0
 
 _TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
@@ -65,6 +66,21 @@ def _resolve_args() -> list[str]:
     raw = os.getenv("HERMES_COPILOT_ACP_ARGS", "").strip()
     if not raw:
         return ["--acp", "--stdio"]
+    return shlex.split(raw)
+
+
+def _resolve_cursor_command() -> str:
+    return (
+        os.getenv("HERMES_CURSOR_ACP_COMMAND", "").strip()
+        or os.getenv("CURSOR_CLI_PATH", "").strip()
+        or "agent"
+    )
+
+
+def _resolve_cursor_args() -> list[str]:
+    raw = os.getenv("HERMES_CURSOR_ACP_ARGS", "").strip()
+    if not raw:
+        return ["acp"]
     return shlex.split(raw)
 
 
@@ -332,7 +348,7 @@ class _ACPChatNamespace:
 
 
 class CopilotACPClient:
-    """Minimal OpenAI-client-compatible facade for Copilot ACP."""
+    """Minimal OpenAI-client-compatible facade for stdio ACP coding agents."""
 
     def __init__(
         self,
@@ -345,13 +361,29 @@ class CopilotACPClient:
         acp_cwd: str | None = None,
         command: str | None = None,
         args: list[str] | None = None,
+        product_name: str = "Copilot",
+        default_api_key: str = "copilot-acp",
+        default_base_url: str = ACP_MARKER_BASE_URL,
         **_: Any,
     ):
-        self.api_key = api_key or "copilot-acp"
-        self.base_url = base_url or ACP_MARKER_BASE_URL
+        self._product_name = product_name
+        self.api_key = api_key or default_api_key
+        self.base_url = base_url or default_base_url
         self._default_headers = dict(default_headers or {})
-        self._acp_command = acp_command or command or _resolve_command()
-        self._acp_args = list(acp_args or args or _resolve_args())
+        if acp_command or command:
+            resolved_command = acp_command or command
+        elif str(default_base_url).lower().startswith(CURSOR_ACP_MARKER_BASE_URL):
+            resolved_command = _resolve_cursor_command()
+        else:
+            resolved_command = _resolve_command()
+        if acp_args is not None or args is not None:
+            resolved_args = acp_args if acp_args is not None else args
+        elif str(default_base_url).lower().startswith(CURSOR_ACP_MARKER_BASE_URL):
+            resolved_args = _resolve_cursor_args()
+        else:
+            resolved_args = _resolve_args()
+        self._acp_command = resolved_command
+        self._acp_args = list(resolved_args or [])
         self._acp_cwd = str(Path(acp_cwd or os.getcwd()).resolve())
         self.chat = _ACPChatNamespace(self)
         self.is_closed = False
@@ -448,9 +480,13 @@ class CopilotACPClient:
                 env=_build_subprocess_env(),
             )
         except FileNotFoundError as exc:
+            if str(self.base_url or "").lower().startswith(CURSOR_ACP_MARKER_BASE_URL):
+                hint = "Install Cursor CLI or set HERMES_CURSOR_ACP_COMMAND/CURSOR_CLI_PATH."
+            else:
+                hint = "Install GitHub Copilot CLI or set HERMES_COPILOT_ACP_COMMAND/COPILOT_CLI_PATH."
             raise RuntimeError(
-                f"Could not start Copilot ACP command '{self._acp_command}'. "
-                "Install GitHub Copilot CLI or set HERMES_COPILOT_ACP_COMMAND/COPILOT_CLI_PATH."
+                f"Could not start {self._product_name} ACP command '{self._acp_command}'. "
+                + hint
             ) from exc
 
         if proc.stdin is None or proc.stdout is None:
@@ -543,8 +579,8 @@ class CopilotACPClient:
                         "directly with a Copilot subscription token) via `hermes setup`.\n\n"
                         f"Original error:\n{stderr_text}"
                     )
-                raise RuntimeError(f"Copilot ACP process exited early: {stderr_text}")
-            raise TimeoutError(f"Timed out waiting for Copilot ACP response to {method}.")
+                raise RuntimeError(f"{self._product_name} ACP process exited early: {stderr_text}")
+            raise TimeoutError(f"Timed out waiting for {self._product_name} ACP response to {method}.")
 
         try:
             _request(
@@ -630,6 +666,20 @@ class CopilotACPClient:
 
         if method == "session/request_permission":
             response = _permission_denied(message_id)
+        elif method == "cursor/ask_question":
+            response = {
+                "jsonrpc": "2.0",
+                "id": message_id,
+                "result": {"outcome": {"outcome": "skipped", "reason": "Hermes ACP shim is non-interactive"}},
+            }
+        elif method == "cursor/create_plan":
+            response = {
+                "jsonrpc": "2.0",
+                "id": message_id,
+                "result": {"outcome": {"outcome": "cancelled"}},
+            }
+        elif method in {"cursor/update_todos", "cursor/task", "cursor/generate_image"}:
+            return True
         elif method == "fs/read_text_file":
             try:
                 path = _ensure_path_within_cwd(str(params.get("path") or ""), cwd)
@@ -684,3 +734,13 @@ class CopilotACPClient:
         process.stdin.write(json.dumps(response) + "\n")
         process.stdin.flush()
         return True
+
+
+class CursorACPClient(CopilotACPClient):
+    """OpenAI-client-compatible facade for Cursor CLI's `agent acp` server."""
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        kwargs.setdefault("product_name", "Cursor")
+        kwargs.setdefault("default_api_key", "cursor-acp")
+        kwargs.setdefault("default_base_url", CURSOR_ACP_MARKER_BASE_URL)
+        super().__init__(*args, **kwargs)

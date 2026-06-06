@@ -901,6 +901,15 @@ def _build_child_progress_callback(
     return _callback
 
 
+
+def _provider_for_acp_command(command: Optional[str]) -> str:
+    """Infer the external-process provider from an explicit ACP command override."""
+    name = os.path.basename(str(command or "").strip()).lower()
+    if name in {"agent", "cursor", "cursor-agent"} or "cursor" in name:
+        return "cursor-acp"
+    return "copilot-acp"
+
+
 def _build_child_agent(
     task_index: int,
     goal: str,
@@ -1086,9 +1095,11 @@ def _build_child_agent(
         effective_acp_args = []
 
     if override_acp_command:
-        # If explicitly forcing an ACP transport override, the provider MUST be copilot-acp
-        # so run_agent.py initializes the CopilotACPClient.
-        effective_provider = "copilot-acp"
+        # If explicitly forcing an ACP transport override, select the matching
+        # external-process provider so run_agent.py initializes the right ACP client.
+        effective_provider = _provider_for_acp_command(override_acp_command)
+        effective_base_url = "acp://cursor" if effective_provider == "cursor-acp" else "acp://copilot"
+        effective_api_key = effective_provider
         effective_api_mode = "chat_completions"
 
     # Resolve reasoning config: delegation override > parent inherit

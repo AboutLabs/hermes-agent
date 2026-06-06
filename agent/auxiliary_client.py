@@ -155,6 +155,9 @@ _PROVIDER_ALIASES = {
     "github-models": "copilot",
     "github-copilot-acp": "copilot-acp",
     "copilot-acp-agent": "copilot-acp",
+    "cursor": "cursor-acp",
+    "cursor-cli": "cursor-acp",
+    "cursor-agent": "cursor-acp",
     "tencent": "tencent-tokenhub",
     "tokenhub": "tencent-tokenhub",
     "tencent-cloud": "tencent-tokenhub",
@@ -3820,26 +3823,27 @@ def resolve_provider_client(
             or _read_main_model(),
             provider,
         )
-        if provider == "copilot-acp":
+        if provider in {"copilot-acp", "cursor-acp"}:
             api_key = str(creds.get("api_key", "")).strip()
             base_url = str(creds.get("base_url", "")).strip()
             command = str(creds.get("command", "")).strip() or None
             args = list(creds.get("args") or [])
             if not final_model:
                 logger.warning(
-                    "resolve_provider_client: copilot-acp requested but no model "
+                    "resolve_provider_client: external ACP requested but no model "
                     "was provided or configured"
                 )
                 return None, None
             if not api_key or not base_url:
                 logger.warning(
-                    "resolve_provider_client: copilot-acp requested but external "
+                    "resolve_provider_client: external ACP requested but external "
                     "process credentials are incomplete"
                 )
                 return None, None
-            from agent.copilot_acp_client import CopilotACPClient
+            from agent.copilot_acp_client import CopilotACPClient, CursorACPClient
 
-            client = CopilotACPClient(
+            client_cls = CursorACPClient if provider == "cursor-acp" else CopilotACPClient
+            client = client_cls(
                 api_key=api_key,
                 base_url=base_url,
                 command=command,

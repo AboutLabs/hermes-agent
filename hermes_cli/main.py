@@ -2800,8 +2800,8 @@ def select_provider_and_model(args=None):
         _model_flow_minimax_oauth(config, current_model, args=args)
     elif selected_provider == "google-gemini-cli":
         _model_flow_google_gemini_cli(config, current_model)
-    elif selected_provider == "copilot-acp":
-        _model_flow_copilot_acp(config, current_model)
+    elif selected_provider in {"copilot-acp", "cursor-acp"}:
+        _model_flow_external_acp(config, current_model, selected_provider)
     elif selected_provider == "copilot":
         _model_flow_copilot(config, current_model)
     elif selected_provider == "custom":
@@ -5274,8 +5274,8 @@ def _model_flow_copilot(config, current_model=""):
         print("No change.")
 
 
-def _model_flow_copilot_acp(config, current_model=""):
-    """GitHub Copilot ACP flow using the local Copilot CLI."""
+def _model_flow_external_acp(config, current_model="", provider_id="copilot-acp"):
+    """External ACP flow using a local coding-agent CLI."""
     from hermes_cli.auth import (
         PROVIDER_REGISTRY,
         _prompt_model_selection,
@@ -5294,18 +5294,21 @@ def _model_flow_copilot_acp(config, current_model=""):
 
     del config
 
-    provider_id = "copilot-acp"
+    provider_id = provider_id or "copilot-acp"
     pconfig = PROVIDER_REGISTRY[provider_id]
 
     status = get_external_process_provider_status(provider_id)
     resolved_command = (
-        status.get("resolved_command") or status.get("command") or "copilot"
+        status.get("resolved_command") or status.get("command") or ("agent" if provider_id == "cursor-acp" else "copilot")
     )
     effective_base = status.get("base_url") or pconfig.inference_base_url
 
-    print("  GitHub Copilot ACP delegates Hermes turns to `copilot --acp`.")
+    if provider_id == "cursor-acp":
+        print("  Cursor ACP delegates Hermes turns to `agent acp`.")
+    else:
+        print("  GitHub Copilot ACP delegates Hermes turns to `copilot --acp`.")
     print("  Hermes currently starts its own ACP subprocess for each request.")
-    print("  Hermes uses your selected model as a hint for the Copilot ACP session.")
+    print("  Hermes uses your selected model as a hint for the ACP session.")
     print(f"  Command: {resolved_command}")
     print(f"  Backend marker: {effective_base}")
     print()
@@ -5315,38 +5318,41 @@ def _model_flow_copilot_acp(config, current_model=""):
     except Exception as exc:
         print(f"  ⚠ {exc}")
         print(
-            "  Set HERMES_COPILOT_ACP_COMMAND or COPILOT_CLI_PATH if Copilot CLI is installed elsewhere."
+            "  Set HERMES_CURSOR_ACP_COMMAND/CURSOR_CLI_PATH or HERMES_COPILOT_ACP_COMMAND/COPILOT_CLI_PATH if the CLI is installed elsewhere."
         )
         return
 
     effective_base = creds.get("base_url") or effective_base
 
     catalog_api_key = ""
-    try:
-        catalog_creds = resolve_api_key_provider_credentials("copilot")
-        catalog_api_key = catalog_creds.get("api_key", "")
-    except Exception:
-        pass
-
-    catalog = fetch_github_model_catalog(catalog_api_key)
-    normalized_current_model = (
-        normalize_copilot_model_id(
-            current_model,
-            catalog=catalog,
-            api_key=catalog_api_key,
+    catalog = []
+    if provider_id == "copilot-acp":
+        try:
+            catalog_creds = resolve_api_key_provider_credentials("copilot")
+            catalog_api_key = catalog_creds.get("api_key", "")
+        except Exception:
+            pass
+        catalog = fetch_github_model_catalog(catalog_api_key)
+    if provider_id == "copilot-acp":
+        normalized_current_model = (
+            normalize_copilot_model_id(
+                current_model,
+                catalog=catalog,
+                api_key=catalog_api_key,
+            )
+            or current_model
         )
-        or current_model
-    )
+    else:
+        normalized_current_model = current_model
 
     if catalog:
         model_list = [item.get("id", "") for item in catalog if item.get("id")]
         print(f"  Found {len(model_list)} model(s) from GitHub Copilot")
     else:
-        model_list = _PROVIDER_MODELS.get("copilot", [])
+        model_list = _PROVIDER_MODELS.get("cursor-acp" if provider_id == "cursor-acp" else "copilot", [])
         if model_list:
-            print(
-                "  ⚠ Could not auto-detect models from GitHub Copilot — showing defaults."
-            )
+            provider_label = "GitHub Copilot" if provider_id == "copilot-acp" else pconfig.name
+            print(f"  ⚠ Could not auto-detect models from {provider_label} — showing defaults.")
             print('    Use "Enter custom model name" if you do not see your model.')
 
     if model_list:
@@ -5364,14 +5370,15 @@ def _model_flow_copilot_acp(config, current_model=""):
         print("No change.")
         return
 
-    selected = (
-        normalize_copilot_model_id(
-            selected,
-            catalog=catalog,
-            api_key=catalog_api_key,
+    if provider_id == "copilot-acp":
+        selected = (
+            normalize_copilot_model_id(
+                selected,
+                catalog=catalog,
+                api_key=catalog_api_key,
+            )
+            or selected
         )
-        or selected
-    )
     _save_model_choice(selected)
 
     cfg = load_config()
@@ -5386,6 +5393,11 @@ def _model_flow_copilot_acp(config, current_model=""):
     deactivate_provider()
 
     print(f"Default model set to: {selected} (via {pconfig.name})")
+
+
+def _model_flow_copilot_acp(config, current_model=""):
+    """Backward-compatible wrapper for the Copilot ACP model flow."""
+    return _model_flow_external_acp(config, current_model, "copilot-acp")
 
 
 def _prompt_api_key(pconfig, existing_key: str, provider_id: str = "") -> tuple:

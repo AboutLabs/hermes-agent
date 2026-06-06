@@ -1,0 +1,4 @@
+name: cursor-acp
+kind: model-provider
+version: 1.0.0
+description: Cursor CLI ACP external-process provider

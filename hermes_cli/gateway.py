@@ -5,6 +5,7 @@ Handles: hermes gateway [run|start|stop|restart|status|install|uninstall|setup]
 """
 
 import asyncio
+import html
 import logging
 import os
 import shutil
@@ -2083,6 +2084,22 @@ def _launchd_user_home() -> Path:
     return Path(pwd.getpwuid(os.getuid()).pw_dir)  # windows-footgun: ok — POSIX launchd (macOS) helper, never invoked on Windows
 
 
+def _launchd_ca_bundle_path():
+    """Return a CA bundle path suitable for headless launchd network tools."""
+    candidates = [
+        os.environ.get("SSL_CERT_FILE"),
+        os.environ.get("REQUESTS_CA_BUNDLE"),
+        os.environ.get("CURL_CA_BUNDLE"),
+        "/opt/homebrew/etc/ca-certificates/cert.pem",
+        "/usr/local/etc/ca-certificates/cert.pem",
+        "/etc/ssl/cert.pem",
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return None
+
+
 def get_launchd_plist_path() -> Path:
     """Return the launchd plist path, scoped per profile.
 
@@ -3158,6 +3175,39 @@ def generate_launchd_plist() -> str:
     )
     prog_args_xml = "\n        ".join(prog_args)
 
+    launchd_env = {
+        "PATH": sane_path,
+        "VIRTUAL_ENV": str(venv_dir),
+        "HERMES_HOME": str(hermes_home),
+        # launchd jobs do not inherit a full login-shell environment. Supplying
+        # the common user/session variables makes CLI tools spawned by the
+        # gateway behave like the same tools in Terminal without requiring them
+        # to consult the login keychain just to discover basic runtime context.
+        "HOME": str(_launchd_user_home()),
+        "USER": os.environ.get("USER") or _launchd_user_home().name,
+        "LOGNAME": os.environ.get("LOGNAME") or os.environ.get("USER") or _launchd_user_home().name,
+        "SHELL": os.environ.get("SHELL") or "/bin/zsh",
+        "LANG": os.environ.get("LANG") or "en_US.UTF-8",
+        "LC_ALL": os.environ.get("LC_ALL") or os.environ.get("LANG") or "en_US.UTF-8",
+    }
+    ca_bundle = _launchd_ca_bundle_path()
+    if ca_bundle:
+        # Prefer explicit OpenSSL/Requests/curl CA bundles for headless network
+        # tools. System curl still uses SecureTransport, but Homebrew curl,
+        # Python requests, git, and many Node tools honor these variables and
+        # can avoid certificate/keychain lookup surprises in LaunchAgent runs.
+        launchd_env.update(
+            {
+                "SSL_CERT_FILE": ca_bundle,
+                "REQUESTS_CA_BUNDLE": ca_bundle,
+                "CURL_CA_BUNDLE": ca_bundle,
+            }
+        )
+    env_xml = "\n".join(
+        f"        <key>{html.escape(key)}</key>\n        <string>{html.escape(str(value))}</string>"
+        for key, value in launchd_env.items()
+    )
+
     return f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -3175,12 +3225,7 @@ def generate_launchd_plist() -> str:
     
     <key>EnvironmentVariables</key>
     <dict>
-        <key>PATH</key>
-        <string>{sane_path}</string>
-        <key>VIRTUAL_ENV</key>
-        <string>{venv_dir}</string>
-        <key>HERMES_HOME</key>
-        <string>{hermes_home}</string>
+{env_xml}
     </dict>
 
     <key>LimitLoadToSessionType</key>
